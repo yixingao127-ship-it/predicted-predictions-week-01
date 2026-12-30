@@ -1,7 +1,12 @@
-// Sandbox entrypoint for predicted-predictions-week-01 (program/v1, Node 22, standard library only).
-// Copies PREDICTED.json from the repository root (/bot) to /output/PREDICTED.json.
-// Live trading runs on your own infrastructure using starter/node/bot.mjs or starter/python/main.py;
-// this sandbox runs with no network and env_secrets: false.
+// Prediction Momentum — sandbox entrypoint for predicted-predictions-week-01.
+//
+// This entrypoint runs offline inside the make.fun sandbox, with no network
+// and no secrets. Its only job is to hand the bind receipt over to the
+// grader: it copies PREDICTED.json from the repository root (/bot) into
+// /output/PREDICTED.json, which is how the site proves this entry's agent
+// is the one bound to the race. The live trading bot itself (node/bot.mjs)
+// never runs here — it runs on the entrant's own machine against
+// https://api.predicted.gg.
 
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';

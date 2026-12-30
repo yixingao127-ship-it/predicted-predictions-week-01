@@ -1,26 +1,22 @@
-// Live prediction market trading bot starter for predicted-predictions-week-01 (Node 22+, stdlib only).
-// Runs on your own machine/server during the seven-day race window, tagging every order
-// with client_order_id "mf1.<commit8>.<n>" for repo-to-tape attribution.
+// Prediction Momentum — live prediction-market bot for predicted-predictions-week-01.
+// Trades Polymarket YES contracts on predicted.gg with a short-vs-long
+// moving-average momentum rule. Prices come from Polymarket's public Gamma
+// API, which needs no key: one clob_token_ids lookup per contract, and the
+// matching entry of outcomePrices is the contract's price. Every race order
+// is tagged mf1.<commit8>.<n> so the tape attributes it to the submitted
+// commit. Node 22, standard library only.
 //
-// Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
-// and POST /v1/orders (with required asset_class="prediction" and time_in_force="gtc").
-// Prices come from Polymarket's public API, with no key, unless you set PRICE_FEED_URL,
-// REFERENCE_PRICES or REFERENCE_PRICE: predicted.gg sends no market prices. With no
-// TRADE_SYMBOLS the bot picks its own contracts from GET /v1/instruments, once a day.
-//
-// Required environment variables (never commit keys):
-//   PREDICTED_API_URL or CT_API_URL  Base URL of the predicted.gg API (default "https://api.predicted.gg")
-//   CT_API_KEY                       API key for your bound predicted.gg agent
-//   RACE_COMMIT8                     First 8 hex chars of your submitted git commit SHA
-// Optional environment variables:
-//   TRADE_SYMBOLS                    Comma-separated symbols (default: up to 8 open YES contracts, picked daily)
-//   PRICE_FEED_URL                   External JSON price endpoint (supports "{symbol}" placeholder)
-//   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
-//   REFERENCE_PRICE                  Single-symbol fallback reference price
-//   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.1", so eight contracts fit in cash)
-//   ONCE                             Set to "1" to run a single evaluation cycle and exit
-//   DRY_RUN                          Set to "1" to log would-be orders without sending any
+// Required env (never commit keys):
+//   CT_API_KEY        API key of the bound predicted.gg agent
+//   RACE_COMMIT8      first 8 hex chars of the submitted commit SHA
+// Optional env:
+//   PREDICTED_API_URL / CT_API_URL   predicted.gg base URL (default https://api.predicted.gg)
+//   TRADE_SYMBOLS     comma-separated symbols (default: pick up to 8 open YES contracts daily)
+//   POLL_INTERVAL_SEC seconds between strategy ticks (default 60)
+//   MAX_POSITION_FRAC max equity fraction per symbol (default 0.1)
+//   PRICE_FEED_URL / REFERENCE_PRICES / REFERENCE_PRICE  caller-supplied prices (win over Gamma)
+//   DRY_RUN           "1" logs the orders it would place and places none
+//   ONCE              "1" runs a single evaluation cycle and exits
 
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -29,34 +25,44 @@ import { pathToFileURL } from 'node:url';
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
 const ASSET_CLASS = 'prediction';
 const TIME_IN_FORCE = 'gtc';
-// What one contract is worth at a price of 1: a contract settles at $1 or $0.
+// A YES contract settles at $1 or $0, so one contract at price p is worth p dollars.
 const UNIT_MULTIPLIER = 1;
-// Decimals a partial sell is rounded down to; a full close sends the exact quantity held.
 const QTY_DECIMALS = 2;
-// How far the fast average must sit from the slow one, as a fraction, before the bot acts.
+// How far the fast average must sit from the slow one, as a fraction, before acting.
 const SIGNAL_THRESHOLD = 0.004;
-// How the bot picks contracts when TRADE_SYMBOLS is not set.
-const PICKS = 8;
-const TRADED_SUFFIX = '_YES.POLYMARKET';
-const PICK_MIN_PRICE = 0.15;
-const PICK_MAX_PRICE = 0.85;
-const PICK_MAX_SPREAD = 0.05;
-// A contract picked on any day of the seven-day race ends after it.
+// How many contracts the bot holds at most, and how large the candidate pool is.
+const MAX_PICKS = 8;
+const CANDIDATE_POOL = 20;
+const YES_SUFFIX = '_YES.POLYMARKET';
+const MIN_TRADE_PRICE = 0.15;
+const MAX_TRADE_PRICE = 0.85;
+// A contract picked during the race must still be open at least this long after.
 const MIN_DAYS_TO_END = 8;
 const DAY_MS = 86_400_000;
-// How many of Polymarket's most traded markets are searched for a contract, and how long until one not found is looked for again.
-const MARKETS_READ = 500;
-const LOOKUP_MS = 900_000;
+const GAMMA_BASE = 'https://gamma-api.polymarket.com';
+// How many of Polymarket's most traded markets are scanned for a contract,
+// and how long before a contract that was not found is looked up again.
+const MARKETS_SCANNED = 500;
+const MARKETS_PAGE_SIZE = 100;
+const LOOKUP_COOLDOWN_MS = 900_000;
+// Prices the signal needs before its first order, and how many it keeps.
+const WARMUP_SAMPLES = 12;
+const HISTORY_CAP = 32;
 
 function requiredEnv(names) {
   for (const name of names) {
-    const val = process.env[name]?.trim();
-    if (val) return val;
+    const value = process.env[name]?.trim();
+    if (value) return value;
   }
   throw new Error(`Missing required environment variable: ${names.join(' or ')}`);
 }
 
-async function apiJson(baseUrl, apiKey, path, init = {}) {
+function stamp() {
+  return new Date().toISOString();
+}
+
+/** One JSON call to predicted.gg, with the agent key as a bearer token. */
+async function callPredicted(baseUrl, apiKey, path, init = {}) {
   const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
   const res = await fetch(url, {
     ...init,
@@ -75,7 +81,8 @@ async function apiJson(baseUrl, apiKey, path, init = {}) {
   return JSON.parse(body);
 }
 
-async function fetchJson(url, init = {}) {
+/** One JSON GET of a public endpoint (Polymarket Gamma needs no key). */
+async function getJson(url, init = {}) {
   const res = await fetch(url, {
     ...init,
     headers: { accept: 'application/json', 'content-type': 'application/json' },
@@ -85,15 +92,15 @@ async function fetchJson(url, init = {}) {
   return res.json();
 }
 
+/** Caller-supplied prices from REFERENCE_PRICES, as a JSON map or SYM=PRICE pairs. */
 function parseReferencePrices() {
   const out = new Map();
   const raw = process.env.REFERENCE_PRICES?.trim();
   if (!raw) return out;
   if (raw.startsWith('{')) {
-    const parsed = JSON.parse(raw);
-    for (const [k, v] of Object.entries(parsed)) {
-      const n = Number(v);
-      if (Number.isFinite(n) && n > 0) out.set(k.trim(), n);
+    for (const [key, value] of Object.entries(JSON.parse(raw))) {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) out.set(key.trim(), n);
     }
     return out;
   }
@@ -105,10 +112,10 @@ function parseReferencePrices() {
   return out;
 }
 
-/** Your own price for `symbol`, from PRICE_FEED_URL, REFERENCE_PRICES or REFERENCE_PRICE. */
+/** A caller-supplied price for `symbol`, from PRICE_FEED_URL or the reference maps. */
 async function ownPrice(state, symbol) {
   if (state.priceFeedUrl) {
-    const doc = await fetchJson(state.priceFeedUrl.replaceAll('{symbol}', encodeURIComponent(symbol)));
+    const doc = await getJson(state.priceFeedUrl.replaceAll('{symbol}', encodeURIComponent(symbol)));
     const candidate = Number(doc?.[symbol] ?? doc?.mid ?? doc?.last ?? doc?.price ?? doc?.bid);
     if (Number.isFinite(candidate) && candidate > 0) return candidate;
   }
@@ -116,10 +123,11 @@ async function ownPrice(state, symbol) {
 }
 
 /**
- * predicted.gg's symbol for one side of a Polymarket market, made from the market's slug the way predicted.gg makes it:
- * its API does not send the token id Polymarket prices a contract by, so the bot finds the contract by this name.
+ * predicted.gg's symbol for one side of a Polymarket market, built from the
+ * market slug the way predicted.gg builds it: predicted.gg sends no token id,
+ * so the bot finds the contract by this name.
  */
-function contractSymbol(slug, side, token) {
+function predictedSymbol(slug, side, token) {
   const suffix = `_${side}.POLYMARKET`;
   let name = slug.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
   const room = 64 - suffix.length;
@@ -130,123 +138,164 @@ function contractSymbol(slug, side, token) {
   return name + suffix;
 }
 
-/** Looks the symbols up among Polymarket's markets, the most traded of the last 24 hours first. */
-async function findContracts(symbols) {
-  const wanted = new Set(symbols);
+/** One page of Polymarket's active markets, most traded in the last day first. */
+async function gammaPage(offset) {
+  return getJson(
+    `${GAMMA_BASE}/markets?active=true&closed=false&order=volume24hr&ascending=false&limit=${MARKETS_PAGE_SIZE}&offset=${offset}`,
+  );
+}
+
+/** A market's two token ids; Gamma sends them as an array or as a JSON string. */
+function tokenList(market) {
+  const raw = market.version === 'v2' ? market.positionIds : market.clobTokenIds;
+  return Array.isArray(raw) ? raw : JSON.parse(raw || '[]');
+}
+
+/**
+ * The token id of each wanted symbol, found by scanning Gamma's most traded
+ * markets for the matching slug, side and token.
+ */
+async function resolveContracts(wanted) {
+  const wantedSet = new Set(wanted);
   const found = new Map();
-  // Gamma sends some lists as arrays and some as a string of JSON.
-  const list = (v) => (Array.isArray(v) ? v : JSON.parse(v || '[]'));
-  for (let offset = 0; offset < MARKETS_READ && found.size < wanted.size; offset += 100) {
-    const markets = await fetchJson(`https://gamma-api.polymarket.com/markets?active=true&closed=false&order=volume24hr&ascending=false&limit=100&offset=${offset}`);
-    for (const m of markets) {
-      const tokens = list(m.version === 'v2' ? m.positionIds : m.clobTokenIds);
-      if (!m.slug || tokens.length !== 2) continue;
+  for (let offset = 0; offset < MARKETS_SCANNED && found.size < wantedSet.size; offset += MARKETS_PAGE_SIZE) {
+    const markets = await gammaPage(offset);
+    for (const market of markets) {
+      const tokens = tokenList(market);
+      if (!market.slug || tokens.length !== 2) continue;
       for (const [i, side] of ['YES', 'NO'].entries()) {
-        const symbol = contractSymbol(m.slug, side, tokens[i]);
-        if (wanted.has(symbol)) found.set(symbol, { symbol, token: tokens[i], volume: Number(m.volume24hr) || 0, endsAt: Date.parse(m.endDate) });
+        const symbol = predictedSymbol(market.slug, side, tokens[i]);
+        if (wantedSet.has(symbol)) {
+          found.set(symbol, {
+            symbol,
+            token: tokens[i],
+            volume: Number(market.volume24hr) || 0,
+            endsAt: Date.parse(market.endDate),
+          });
+        }
       }
     }
-    if (markets.length < 100) break;
+    if (markets.length < MARKETS_PAGE_SIZE) break;
   }
   return found;
 }
 
-/** The price of every token, from Polymarket's Gamma API (outcomePrices per side).
- * The CLOB order-book endpoint (clob.polymarket.com/books) returns HTTP 403 from
- * this VM, so Gamma is used instead; bid = ask = the outcome price, so the
- * pick filter's spread check passes and the price-range check still applies.
- * Gamma takes one token id per clob_token_ids call (more returns 422). */
-async function fetchBooks(tokens) {
-  const books = new Map();
-  if (tokens.length === 0) return books;
-  const wanted = new Set(tokens);
-  // Gamma accepts a single token id per clob_token_ids call (more returns 422).
-  for (const token of tokens) {
-    const markets = await fetchJson(`https://gamma-api.polymarket.com/markets?clob_token_ids=${encodeURIComponent(token)}`);
-    for (const m of markets) {
-      const ids = Array.isArray(m.clobTokenIds) ? m.clobTokenIds : JSON.parse(m.clobTokenIds || '[]');
-      const prices = Array.isArray(m.outcomePrices) ? m.outcomePrices : JSON.parse(m.outcomePrices || '[]');
-      for (let j = 0; j < ids.length && j < prices.length; j++) {
-        if (!wanted.has(ids[j])) continue;
-        const mid = Number(prices[j]);
-        if (Number.isFinite(mid) && mid > 0 && mid < 1) books.set(ids[j], { bid: mid, ask: mid, mid });
-      }
-    }
+/**
+ * The price of one contract from Gamma: Gamma takes exactly one token id per
+ * clob_token_ids call (more than one comes back 422), and the price is the
+ * outcomePrices entry at the token's position in the market's token list.
+ * The CLOB order-book endpoint is not used: it refuses this machine.
+ */
+async function gammaPriceFor(token) {
+  const markets = await getJson(`${GAMMA_BASE}/markets?clob_token_ids=${encodeURIComponent(token)}`);
+  for (const market of markets) {
+    const tokens = tokenList(market);
+    const index = tokens.indexOf(token);
+    if (index < 0) continue;
+    const prices = Array.isArray(market.outcomePrices) ? market.outcomePrices : JSON.parse(market.outcomePrices || '[]');
+    const price = Number(prices[index]);
+    if (Number.isFinite(price) && price > 0) return price;
   }
-  return books;
+  return null;
 }
 
-/** The public price source: the middle of the best bid and ask on Polymarket's order book, in one call for every contract. */
-async function fetchPublicPrices(state, symbols) {
+/**
+ * The public price of every symbol: resolve token ids first, then ask Gamma
+ * for each token on its own. A contract whose price cannot be read is left
+ * out of this cycle rather than failing the whole cycle.
+ */
+async function fetchPrices(state, symbols) {
   const unknown = symbols.filter((s) => !state.tokens.has(s));
   if (unknown.length > 0 && Date.now() >= state.nextLookup) {
-    for (const [symbol, c] of await findContracts(unknown)) state.tokens.set(symbol, c.token);
-    state.nextLookup = Date.now() + LOOKUP_MS;
+    for (const [symbol, contract] of await resolveContracts(unknown)) {
+      state.tokens.set(symbol, contract.token);
+    }
+    state.nextLookup = Date.now() + LOOKUP_COOLDOWN_MS;
   }
-  const known = symbols.filter((s) => state.tokens.has(s));
-  const books = await fetchBooks(known.map((s) => state.tokens.get(s)));
   const prices = new Map();
-  for (const symbol of known) {
-    const book = books.get(state.tokens.get(symbol));
-    if (book) prices.set(symbol, book.mid);
+  for (const symbol of symbols) {
+    if (!state.tokens.has(symbol)) continue;
+    try {
+      const price = await gammaPriceFor(state.tokens.get(symbol));
+      if (price !== null) prices.set(symbol, price);
+    } catch (err) {
+      console.error(`[${stamp()}] ${symbol} price lookup failed: ${err.message}`);
+    }
   }
   return prices;
 }
 
-/** The contracts to trade: open YES contracts, the most traded first, priced in the middle range, with a tight book and an end after the race. */
-async function pickContracts(state) {
+/**
+ * The contracts to trade: open YES contracts from predicted.gg, the most
+ * traded first, priced in the middle range, ending after the race. The
+ * candidate pool is the top 20 by volume; at most 8 are picked.
+ */
+async function chooseContracts(state) {
   const listed = [];
   let cursor = '';
   do {
-    const page = await apiJson(state.baseUrl, state.apiKey, `/v1/instruments?asset_class=prediction&resolution_status=open&limit=500${cursor && `&cursor=${encodeURIComponent(cursor)}`}`);
-    for (const i of page.items) {
-      if (i.tradable && !i.close_only && i.symbol.endsWith(TRADED_SUFFIX)) listed.push(i.symbol);
+    const page = await callPredicted(
+      state.baseUrl,
+      state.apiKey,
+      `/v1/instruments?asset_class=prediction&resolution_status=open&limit=500${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+    );
+    for (const item of page.items ?? []) {
+      if (item.tradable && !item.close_only && item.symbol.endsWith(YES_SUFFIX)) listed.push(item.symbol);
     }
     cursor = page.has_more ? page.next_cursor : '';
   } while (cursor);
   if (listed.length === 0) return [];
-  const contracts = [...(await findContracts(listed)).values()]
+  const contracts = [...(await resolveContracts(listed)).values()]
     .filter((c) => c.endsAt > Date.now() + MIN_DAYS_TO_END * DAY_MS)
     .sort((a, b) => b.volume - a.volume)
-    .slice(0, 20); // bound the per-token Gamma price lookups (one call per token)
-  const books = await fetchBooks(contracts.map((c) => c.token));
-  const picks = contracts
-    .filter(({ token }) => {
-      const book = books.get(token);
-      return book && book.mid >= PICK_MIN_PRICE && book.mid <= PICK_MAX_PRICE && book.ask - book.bid <= PICK_MAX_SPREAD;
-    })
-    .slice(0, PICKS);
-  for (const c of picks) state.tokens.set(c.symbol, c.token);
-  return picks.map((c) => c.symbol);
+    .slice(0, CANDIDATE_POOL);
+  const picks = [];
+  for (const contract of contracts) {
+    if (picks.length >= MAX_PICKS) break;
+    state.tokens.set(contract.symbol, contract.token);
+    let price = null;
+    try {
+      price = await gammaPriceFor(contract.token);
+    } catch (err) {
+      console.error(`[${stamp()}] ${contract.symbol} price lookup failed: ${err.message}`);
+    }
+    if (price !== null && price >= MIN_TRADE_PRICE && price <= MAX_TRADE_PRICE) picks.push(contract.symbol);
+  }
+  return picks;
 }
 
-/** What to trade this cycle: TRADE_SYMBOLS when set, else the day's picks and every YES contract still held. */
-async function currentSymbols(state, positions) {
+/** What to trade this cycle: TRADE_SYMBOLS when set, else the day's picks plus every YES contract still held. */
+async function symbolsThisCycle(state, positions) {
   if (state.symbols.length > 0) return state.symbols;
   if (Date.now() >= state.nextPick) {
     try {
-      const picks = await pickContracts(state);
+      const picks = await chooseContracts(state);
       if (picks.length > 0) {
         state.picks = picks;
         state.nextPick = Date.now() + DAY_MS;
-        console.log(`[${new Date().toISOString()}] picked ${picks.length} contracts: ${picks.join(', ')}`);
+        console.log(`[${stamp()}] picked ${picks.length} contracts: ${picks.join(', ')}`);
       } else {
-        console.warn(`[${new Date().toISOString()}] no open contract to pick yet; trying again next cycle`);
+        console.warn(`[${stamp()}] no open contract to pick yet; trying again next cycle`);
       }
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] picking contracts failed, trying again next cycle: ${err.message}`);
+      console.error(`[${stamp()}] picking contracts failed, trying again next cycle: ${err.message}`);
     }
   }
-  const held = [...positions].filter(([symbol, pos]) => pos.qty > 0 && symbol.endsWith(TRADED_SUFFIX)).map(([symbol]) => symbol);
+  const held = [...positions]
+    .filter(([symbol, pos]) => pos.qty > 0 && symbol.endsWith(YES_SUFFIX))
+    .map(([symbol]) => symbol);
   return [...new Set([...held, ...state.picks])];
 }
 
-/** Simple short-vs-long moving-average momentum signal with conservative risk sizing for MPPM(gamma=10); null until it has 12 prices. */
-function computeSignal(closes) {
-  if (closes.length < 12) return null;
+/**
+ * Short-vs-long moving-average momentum with conservative sizing for
+ * MPPM(gamma=10); null until the warmup prices are in.
+ */
+function momentum(closes) {
+  if (closes.length < WARMUP_SAMPLES) return null;
   const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
   const fast = mean(closes.slice(-4));
-  const slow = mean(closes.slice(-12));
+  const slow = mean(closes.slice(-WARMUP_SAMPLES));
   const diff = (fast - slow) / slow;
   if (diff > SIGNAL_THRESHOLD) return 1;
   if (diff < -SIGNAL_THRESHOLD) return -1;
@@ -259,32 +308,45 @@ function floorQty(qty) {
   return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS);
 }
 
+/**
+ * Sends one order, or logs it and sends nothing when DRY_RUN=1. Returns the
+ * accepted order payload (or a dry-run stand-in) so the caller can log it.
+ */
+async function sendOrder(state, request) {
+  if (state.dryRun) {
+    const size = request.notional ? `$${request.notional}` : request.qty;
+    console.log(`[${stamp()}] [DRY_RUN] would ${request.side} ${size} ${request.symbol} id=${request.client_order_id}`);
+    return { order: { status: 'dry-run' }, receipt: { order_id: '' } };
+  }
+  return callPredicted(state.baseUrl, state.apiKey, '/v1/orders', {
+    method: 'POST',
+    body: JSON.stringify(request),
+  });
+}
+
 async function step(state) {
   const [account, posList] = await Promise.all([
-    apiJson(state.baseUrl, state.apiKey, '/v1/account'),
-    apiJson(state.baseUrl, state.apiKey, '/v1/positions'),
+    callPredicted(state.baseUrl, state.apiKey, '/v1/account'),
+    callPredicted(state.baseUrl, state.apiKey, '/v1/positions'),
   ]);
   const equity = Number(account.equity ?? 0);
   if (!Number.isFinite(equity) || equity <= 0) {
     throw new Error('Account equity unavailable or non-positive');
   }
   const positions = new Map(
-    (posList.items ?? []).map((p) => [
-      String(p.symbol),
-      {
-        qty: Number(p.qty ?? 0),
-        qtyText: String(p.qty ?? '0'),
-      },
-    ]),
+    (posList.items ?? []).map((p) => [String(p.symbol), { qty: Number(p.qty ?? 0), qtyText: String(p.qty ?? '0') }]),
   );
 
-  const symbols = await currentSymbols(state, positions);
+  const symbols = await symbolsThisCycle(state, positions);
   let publicPrices = null;
   if (state.usePublicPrices) {
     try {
-      publicPrices = await fetchPublicPrices(state, symbols);
+      publicPrices = await fetchPrices(state, symbols);
+      console.log(
+        `[${stamp()}] prices: ${[...publicPrices.entries()].map(([s, p]) => `${s}=${p}`).join(', ') || 'none'}`,
+      );
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] price source failed, cycle skipped: ${err.message}`);
+      console.error(`[${stamp()}] price source failed, cycle skipped: ${err.message}`);
       return;
     }
   }
@@ -299,18 +361,18 @@ async function step(state) {
       why = `price feed failed (${err.message})`;
     }
     if (!price) {
-      console.warn(`[${new Date().toISOString()}] ${symbol} skipped this cycle: ${why}`);
+      console.warn(`[${stamp()}] ${symbol} skipped this cycle: ${why}`);
       continue;
     }
 
-    // After three missed cycles the earlier prices are stale: the 12 are gathered again.
+    // After three missed cycles the earlier prices are stale: gather 12 again.
     const last = state.history.get(symbol);
     const hist = last && Date.now() - last.at <= 4 * state.pollSec * 1000 ? last.prices : [];
     hist.push(price);
-    if (hist.length > 32) hist.shift();
+    if (hist.length > HISTORY_CAP) hist.shift();
     state.history.set(symbol, { at: Date.now(), prices: hist });
 
-    const signal = computeSignal(hist);
+    const signal = momentum(hist);
     if (signal === null) continue; // Just started: hold what is open until there is a signal.
     const unitValue = price * UNIT_MULTIPLIER;
     const currentValue = pos.qty * unitValue;
@@ -346,25 +408,19 @@ async function step(state) {
     }
 
     let accepted;
-    if (state.dryRun) {
-      const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
-      console.log(`[${new Date().toISOString()}] DRY_RUN would ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} (no order sent)`);
-      continue;
-    }
     try {
-      accepted = await apiJson(state.baseUrl, state.apiKey, '/v1/orders', {
-        method: 'POST',
-        body: JSON.stringify(orderRequest),
-      });
+      accepted = await sendOrder(state, orderRequest);
     } catch (err) {
       // Refused: the market is closed, say, or has left the list. The other symbols still get their turn.
-      console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`);
+      console.error(`[${stamp()}] ${symbol} order refused: ${err.message}`);
       continue;
     }
     const orderStatus = accepted.order?.status ?? 'accepted';
     const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
     const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
-    console.log(`[${new Date().toISOString()}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
+    console.log(
+      `[${stamp()}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} order=${orderId} status=${orderStatus}`,
+    );
   }
 }
 
@@ -387,8 +443,8 @@ async function main() {
   const referencePrice = Number.isFinite(refSingle) && refSingle > 0 ? refSingle : null;
   // Whatever you set wins: the public source is read only when none of the three is there.
   const usePublicPrices = !priceFeedUrl && !process.env.REFERENCE_PRICES?.trim() && referencePrice === null;
-  const runOnce = process.env.ONCE === '1';
   const dryRun = process.env.DRY_RUN === '1';
+  const runOnce = process.env.ONCE === '1';
 
   const state = {
     baseUrl,
@@ -398,10 +454,10 @@ async function main() {
     pollSec,
     maxPosFrac,
     usePublicPrices,
-    dryRun,
     priceFeedUrl,
     referencePrices,
     referencePrice,
+    dryRun,
     // Starts at the clock, so a restarted bot never reuses a client_order_id (predicted.gg refuses a reused one).
     seq: Math.floor(Date.now() / 1000),
     history: new Map(),
@@ -411,13 +467,15 @@ async function main() {
     tokens: new Map(),
     nextLookup: 0,
   };
-  console.log(`Starting predicted-predictions-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPosFrac=${maxPosFrac})`);
+  console.log(
+    `Starting predicted-predictions-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPosFrac=${maxPosFrac}${dryRun ? ', DRY_RUN' : ''})`,
+  );
 
   while (true) {
     try {
       await step(state);
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] cycle error: ${err.message}`);
+      console.error(`[${stamp()}] cycle error: ${err.message}`);
     }
     if (runOnce) break;
     await new Promise((r) => setTimeout(r, pollSec * 1000));
